@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS closures (
 
 BOOKINGS_TABLE = """
 -- Bookings outlive their resource and keep its last name; AUTOINCREMENT never reuses an id.
+-- resource_deleted marks bookings of a deleted resource, so a new resource with its id starts empty.
 CREATE TABLE IF NOT EXISTS bookings (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     resource_id TEXT NOT NULL,
@@ -39,7 +40,8 @@ CREATE TABLE IF NOT EXISTS bookings (
     start TEXT NOT NULL,
     end TEXT NOT NULL,
     status TEXT NOT NULL,
-    cancel_reason TEXT
+    cancel_reason TEXT,
+    resource_deleted INTEGER NOT NULL DEFAULT 0
 )
 """
 
@@ -112,11 +114,15 @@ class Store:
     def rename_resource(self, resource_id: str, name: str) -> None:
         with self.conn:
             self.conn.execute("UPDATE resources SET name = ? WHERE id = ?", (name, resource_id))
-            self.conn.execute("UPDATE bookings SET resource_name = ? WHERE resource_id = ?", (name, resource_id))
+            self.conn.execute(
+                "UPDATE bookings SET resource_name = ? WHERE resource_id = ? AND NOT resource_deleted",
+                (name, resource_id),
+            )
 
     def delete_resource(self, resource_id: str) -> None:
         with self.conn:
             self.conn.execute("DELETE FROM resources WHERE id = ?", (resource_id,))
+            self.conn.execute("UPDATE bookings SET resource_deleted = 1 WHERE resource_id = ?", (resource_id,))
 
     # holidays
     def list_holidays(self) -> list[dict]:
@@ -151,7 +157,7 @@ class Store:
         rows = self.conn.execute(
             "SELECT start, end FROM closures WHERE resource_id = ? AND start < ? AND end > ?"
             " UNION ALL SELECT start, end FROM bookings"
-            " WHERE resource_id = ? AND status = 'active' AND start < ? AND end > ?",
+            " WHERE resource_id = ? AND NOT resource_deleted AND status = 'active' AND start < ? AND end > ?",
             (resource_id, end, start) * 2,
         )
         return [dict(r) for r in rows]

@@ -165,6 +165,9 @@ def test_resource_deletion_keeps_bookings_and_ids(room):
     assert admin_list(room) == [first, second]
     new = booked(room, "2026-12-15T09:00", "2026-12-15T10:00", resource="hall")
     assert new["id"] > second["id"]
+    room.post("/resources", json={"id": "room", "name": "Studio"}, headers=ADMIN)
+    room.patch("/resources/room", json={"name": "Big Studio"}, headers=ADMIN)
+    assert admin_list(room, resource_id="room") == [first, second]
 
 
 def test_ids_are_not_reused_after_reset(room):
