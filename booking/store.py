@@ -93,6 +93,9 @@ class Store:
             return False
         return True
 
+    def is_holiday(self, day: str) -> bool:
+        return self.conn.execute("SELECT 1 FROM holidays WHERE date = ?", (day,)).fetchone() is not None
+
     def delete_holiday(self, day: str) -> bool:
         with self.conn:
             return self.conn.execute("DELETE FROM holidays WHERE date = ?", (day,)).rowcount > 0
@@ -103,6 +106,14 @@ class Store:
             "SELECT id, resource_id, start, end, reason FROM closures"
             " WHERE resource_id = ? ORDER BY start, id",
             (resource_id,),
+        )
+        return [dict(r) for r in rows]
+
+    def closures_between(self, resource_id: str, start: str, end: str) -> list[dict]:
+        """Closures of the resource that overlap [start, end)."""
+        rows = self.conn.execute(
+            "SELECT start, end FROM closures WHERE resource_id = ? AND start < ? AND end > ?",
+            (resource_id, end, start),
         )
         return [dict(r) for r in rows]
 

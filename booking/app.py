@@ -1,11 +1,13 @@
 import json
 import secrets
+from datetime import date, datetime, timedelta
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from booking.availability import free_intervals
 from booking.clock import Clock
 from booking.store import Store
 from booking.validation import (
@@ -155,5 +157,20 @@ def create_app(db_path: str, admin_token: str, test_mode: bool) -> FastAPI:
         if not closure_id.isdigit() or not store.delete_closure(resource_id, int(closure_id)):
             raise not_found("closure")
         return Response(status_code=204)
+
+    # availability
+    @app.get("/resources/{resource_id}/availability")
+    async def availability(resource_id: str, request: Request) -> dict:
+        existing_resource(resource_id)
+        day_text = parse_date(request.query_params.get("date"))
+        day = date.fromisoformat(day_text)
+        settings = store.get_settings()
+        closures = store.closures_between(
+            resource_id, format_datetime(datetime.combine(day, datetime.min.time())),
+            format_datetime(datetime.combine(day + timedelta(days=1), datetime.min.time())),
+        )
+        busy = [(datetime.fromisoformat(c["start"]), datetime.fromisoformat(c["end"])) for c in closures]
+        free = free_intervals(day, clock.now(settings["timezone"]), settings, store.is_holiday(day_text), busy)
+        return {"date": day_text, "free": free}
 
     return app
