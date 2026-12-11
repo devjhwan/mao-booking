@@ -89,6 +89,20 @@ def free_intervals(
     return [[_to_hhmm(start), _to_hhmm(end)] for start, end in spans]
 
 
+def booking_error(start: datetime, end: datetime, now: datetime, settings: dict, is_holiday: bool) -> str | None:
+    """Why a same-date booking [start, end) breaks a facility rule, or None if it does not."""
+    day = start.date()
+    span = span_on(day, start, end)
+    if not any(lo <= span[0] and span[1] <= hi for lo, hi in operating_spans(day, settings, is_holiday)):
+        return "booking must lie within one operating interval"
+    if start < now:
+        return "start has already passed"
+    last = last_bookable_date(now.date(), settings["booking_window"])
+    if last is not None and day > last:
+        return "date is beyond the booking window"
+    return None
+
+
 def _to_minutes(value: str) -> int:
     return int(value[:2]) * 60 + int(value[3:])
 
