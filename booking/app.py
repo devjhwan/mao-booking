@@ -1,13 +1,14 @@
 import json
+import re
 import secrets
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from booking.availability import booking_error, free_intervals
+from booking.availability import SLOT_MINUTES, booking_error, free_intervals
 from booking.clock import Clock
 from booking.store import Store
 from booking.validation import (
@@ -21,6 +22,9 @@ from booking.validation import (
     require_object,
     require_str,
 )
+
+# Ids SQLite can hold; anything else cannot be a booking.
+BOOKING_ID_RE = re.compile(r"[0-9]{1,18}")
 
 
 def not_found(what: str) -> HTTPException:
@@ -53,9 +57,21 @@ def create_app(db_path: str, admin_token: str, test_mode: bool) -> FastAPI:
         return JSONResponse({"detail": "invalid request"}, status_code=400)
 
     def admin(request: Request) -> None:
-        scheme, _, value = request.headers.get("authorization", "").partition(" ")
-        if scheme.lower() != "bearer" or not secrets.compare_digest(value.strip().encode(), admin_token.encode()):
+        if not is_admin(request):
             raise HTTPException(status_code=401, detail="admin token required", headers={"WWW-Authenticate": "Bearer"})
+
+    def is_admin(request: Request) -> bool:
+        scheme, _, value = request.headers.get("authorization", "").partition(" ")
+        return scheme.lower() == "bearer" and secrets.compare_digest(value.strip().encode(), admin_token.encode())
+
+    def user(request: Request) -> str:
+        user_id = request.headers.get("x-user-id", "")
+        if not user_id:
+            raise HTTPException(status_code=401, detail="X-User-Id header required")
+        return user_id
+
+    def now() -> datetime:
+        return clock.now(store.get_settings()["timezone"])
 
     def existing_resource(resource_id: str) -> dict:
         resource = store.get_resource(resource_id)
@@ -161,9 +177,7 @@ def create_app(db_path: str, admin_token: str, test_mode: bool) -> FastAPI:
     # bookings
     @app.post("/bookings", status_code=201)
     async def create_booking(request: Request) -> dict:
-        user_id = request.headers.get("x-user-id", "")
-        if not user_id:
-            raise HTTPException(status_code=401, detail="X-User-Id header required")
+        user_id = user(request)
         body = require_object(await read_json(request))
         resource_id = require_str(body, "resource_id")
         start = parse_slot_datetime(require_str(body, "start"), "start")
@@ -183,6 +197,42 @@ def create_app(db_path: str, admin_token: str, test_mode: bool) -> FastAPI:
         if booking is None:
             raise HTTPException(status_code=409, detail="time overlaps a booking or closure of the resource")
         return booking
+
+    @app.get("/bookings", dependencies=[Depends(admin)])
+    async def list_bookings(request: Request) -> list:
+        where, params = "", ()
+        if "resource_id" in request.query_params:
+            where, params = " AND resource_id = ?", (request.query_params["resource_id"],)
+        if "from" in request.query_params:
+            where += " AND substr(start, 1, 10) >= ?"
+            params += (parse_date(request.query_params["from"], "from"),)
+        if "to" in request.query_params:
+            where += " AND substr(start, 1, 10) <= ?"
+            params += (parse_date(request.query_params["to"], "to"),)
+        return store.list_bookings(where, params)
+
+    @app.get("/me/bookings")
+    async def my_bookings(request: Request) -> list:
+        return store.list_bookings(
+            " AND user_id = ? AND status = 'active' AND end > ?", (user(request), format_datetime(now()))
+        )
+
+    @app.delete("/bookings/{booking_id}")
+    async def cancel_booking(booking_id: str, request: Request) -> dict:
+        by_admin = is_admin(request)
+        user_id = "" if by_admin else user(request)
+        booking = store.get_booking(int(booking_id)) if BOOKING_ID_RE.fullmatch(booking_id) else None
+        if booking is None or not (by_admin or booking["user_id"] == user_id):
+            raise not_found("booking")
+        current = now()
+        # The nearest slot boundary at or after now; the store keeps it within the booking.
+        new_end = current + timedelta(minutes=-current.minute % SLOT_MINUTES)
+        result = store.cancel_or_shorten(
+            booking["id"], format_datetime(current), format_datetime(new_end), "admin" if by_admin else "user"
+        )
+        if result is None:
+            raise HTTPException(status_code=409, detail="booking has already ended or been cancelled")
+        return result
 
     # availability
     @app.get("/resources/{resource_id}/availability")
