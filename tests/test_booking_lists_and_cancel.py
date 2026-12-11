@@ -154,13 +154,10 @@ def test_bookings_show_current_resource_name(room):
     assert room.get("/me/bookings", headers=USER).json()[0]["resource_name"] == "Big Room"
 
 
-def test_resource_deletion_keeps_bookings(room):
-    first = booked(room, "2026-12-15T09:00", "2026-12-15T10:00")
-    second = booked(room, "2026-12-16T09:00", "2026-12-16T10:00")
+def test_resource_deletion_cancels_its_bookings(room):
+    booked(room, "2026-12-15T09:00", "2026-12-15T10:00")
+    other = booked(room, "2026-12-15T09:00", "2026-12-15T10:00", resource="hall")
     assert room.delete("/resources/room", headers=ADMIN).status_code == 200
-    assert admin_list(room) == [first, second]
+    assert admin_list(room) == [other]
     room.post("/resources", json={"id": "room", "name": "Studio"}, headers=ADMIN)
-    room.patch("/resources/room", json={"name": "Big Studio"}, headers=ADMIN)
-    assert admin_list(room, resource_id="room") == [first, second]
-    assert cancel(room, first["id"]).status_code == 204
-    assert admin_list(room) == [second]
+    assert admin_list(room, resource_id="room") == []

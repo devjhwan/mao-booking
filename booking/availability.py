@@ -103,6 +103,21 @@ def booking_error(start: datetime, end: datetime, now: datetime, settings: dict,
     return None
 
 
+def usable_parts(
+    start: datetime, end: datetime, today: date, settings: dict, is_holiday: bool, closures: list[tuple[datetime, datetime]]
+) -> list[list[str]]:
+    """The pieces of a same-date booking [start, end) that each lie inside one operating interval, outside every
+    closure, on a date inside the booking window; earliest first, as [start, end] date-times."""
+    day = start.date()
+    last = last_bookable_date(today, settings["booking_window"])
+    if last is not None and day > last:
+        return []
+    lo, hi = span_on(day, start, end)
+    inside = [(max(lo, a), min(hi, b)) for a, b in operating_spans(day, settings, is_holiday) if max(lo, a) < min(hi, b)]
+    closed = [span for c_start, c_end in closures if (span := span_on(day, c_start, c_end))]
+    return [[f"{day}T{_to_hhmm(a)}", f"{day}T{_to_hhmm(b)}"] for a, b in sorted(subtract(inside, closed))]
+
+
 def _to_minutes(value: str) -> int:
     return int(value[:2]) * 60 + int(value[3:])
 

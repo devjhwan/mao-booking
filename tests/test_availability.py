@@ -117,7 +117,8 @@ def test_past_dates_are_empty(room):
         ("2026-12-15T10:00", {"unit": "week", "amount": 2}, "2026-12-29"),
         ("2027-03-31T10:00", {"unit": "month", "amount": 1}, "2027-04-30"),
         ("2026-12-31T10:00", {"unit": "month", "amount": 2}, "2027-02-28"),
-        ("2026-12-15T10:00", {"unit": "month", "amount": 13}, "2028-01-15"),
+        ("2026-12-15T10:00", {"unit": "month", "amount": 12}, "2027-12-15"),
+        ("2026-12-15T10:00", {"unit": "day", "amount": 365}, "2027-12-15"),
     ],
 )
 def test_booking_window(room, now, window, last):
@@ -129,8 +130,8 @@ def test_booking_window(room, now, window, last):
     assert free(room, after) == []
 
 
-def test_timezone_change_keeps_local_hours(room):
-    set_now(room, "2026-12-15T09:10")
+def test_timezone_change_keeps_the_instant_and_local_hours(room):
+    set_now(room, "2026-12-15T23:10")  # Seoul, which is 09:10 in New York
     put_settings(room, timezone="America/New_York")
     assert free(room, "2026-12-15") == [["09:15", "18:00"]]
     assert free(room, "2026-12-16") == [["08:00", "18:00"]]
