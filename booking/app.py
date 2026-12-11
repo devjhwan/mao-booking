@@ -27,9 +27,12 @@ def not_found(what: str) -> HTTPException:
 
 async def read_json(request: Request) -> object:
     try:
-        return json.loads(await request.body())
-    except ValueError:
+        body = json.loads(await request.body())
+        # Rejects text that cannot be stored, such as lone UTF-16 surrogates ("\ud800").
+        json.dumps(body, ensure_ascii=False).encode("utf-8")
+    except (ValueError, RecursionError):
         raise bad("request body must be valid JSON")
+    return body
 
 
 def create_app(db_path: str, admin_token: str, test_mode: bool) -> FastAPI:
