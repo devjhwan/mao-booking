@@ -3,7 +3,7 @@ import asyncio
 import httpx
 import pytest
 
-from conftest import ADMIN
+from conftest import ADMIN, is_uuid4
 from test_availability import close, free, put_settings, set_now
 
 USER = {"X-User-Id": "alice"}
@@ -31,15 +31,13 @@ def test_creates_booking_with_current_resource_name(room):
     first = book(room, "2026-12-15T14:00", "2026-12-15T15:30")
     assert first.status_code == 201
     body = first.json()
-    assert isinstance(body.pop("id"), int)
+    assert is_uuid4(body.pop("id"))
     assert body == {
         "resource_id": "room",
         "resource_name": "Big Room",
         "user_id": "alice",
         "start": "2026-12-15T14:00",
         "end": "2026-12-15T15:30",
-        "status": "active",
-        "cancel_reason": None,
     }
     second = book(room, "2026-12-15T16:00", "2026-12-15T17:00")
     assert second.json()["id"] != first.json()["id"]

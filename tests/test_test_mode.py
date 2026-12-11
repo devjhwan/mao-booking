@@ -44,8 +44,8 @@ def test_reset_deletes_everything_and_restores_default_settings(client):
 
     r = client.post("/test/reset", headers=ADMIN)
     assert r.status_code == 200
-    assert client.get("/resources").json() == []
-    assert client.get("/holidays").json() == []
+    assert client.get("/resources").json()["contents"] == []
+    assert client.get("/holidays").json()["contents"] == []
     assert client.get("/settings").json() == DEFAULT_SETTINGS
     client.post("/resources", json={"id": "a", "name": "A"}, headers=ADMIN)
     assert client.get("/resources/a/closures").json() == []

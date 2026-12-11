@@ -83,8 +83,8 @@ def free_intervals(
         return []
     removed = [span for start, end in busy if (span := span_on(day, start, end))]
     if day == today:
-        minutes = now.hour * 60 + now.minute
-        removed.append((0, -(-minutes // SLOT_MINUTES) * SLOT_MINUTES))
+        seconds = (now.hour * 60 + now.minute) * 60 + now.second
+        removed.append((0, -(-seconds // (SLOT_MINUTES * 60)) * SLOT_MINUTES))
     spans = merge(subtract(operating_spans(day, settings, is_holiday), removed))
     return [[_to_hhmm(start), _to_hhmm(end)] for start, end in spans]
 
