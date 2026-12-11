@@ -1,30 +1,46 @@
 import json
-import re
+import math
 import secrets
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from booking.availability import SLOT_MINUTES, booking_error, free_intervals
+from booking.availability import booking_error, free_intervals
 from booking.clock import Clock
 from booking.store import Store
 from booking.validation import (
     bad,
     format_datetime,
+    format_instant,
     parse_date,
     parse_datetime,
+    parse_page,
     parse_resource_id,
     parse_settings,
     parse_slot_datetime,
+    parse_uuid,
     require_object,
     require_str,
 )
 
-# Ids SQLite can hold; anything else cannot be a booking.
-BOOKING_ID_RE = re.compile(r"[0-9]{1,18}")
+LOG_TYPES = (
+    "booking.created",
+    "booking.cancelled",
+    "booking.ended",
+    "booking.shortened",
+    "booking.split",
+    "settings.updated",
+    "holiday.added",
+    "holiday.deleted",
+    "closure.added",
+    "closure.deleted",
+    "resource.added",
+    "resource.deleted",
+    "resource.renamed",
+)
 
 
 def not_found(what: str) -> HTTPException:
@@ -39,6 +55,30 @@ async def read_json(request: Request) -> object:
     except (ValueError, RecursionError):
         raise bad("request body must be valid JSON")
     return body
+
+
+def paginated(request: Request, fetch) -> dict:
+    """The page of a list that the query string asks for; fetch(page, size) returns its rows and total."""
+    page, size = parse_page(request.query_params)
+    contents, total = fetch(page, size)
+    return {
+        "contents": contents,
+        "page": page,
+        "size": size,
+        "content_length": len(contents),
+        "total_length": total,
+        "total_pages": math.ceil(total / size),
+    }
+
+
+def date_filters(request: Request, column: str) -> tuple[str, tuple]:
+    """SQL conditions for the from and to dates of the query string, compared with the date of `column`."""
+    where, params = "", ()
+    for field, op in (("from", ">="), ("to", "<=")):
+        if field in request.query_params:
+            where += f" AND substr({column}, 1, 10) {op} ?"
+            params += (parse_date(request.query_params[field], field),)
+    return where, params
 
 
 def create_app(db_path: str, admin_token: str, test_mode: bool) -> FastAPI:
@@ -73,6 +113,15 @@ def create_app(db_path: str, admin_token: str, test_mode: bool) -> FastAPI:
     def now() -> datetime:
         return clock.now(store.get_settings()["timezone"])
 
+    def at() -> str:
+        """The current time as a log entry's at."""
+        return format_instant(now())
+
+    @app.middleware("http")
+    async def end_bookings(request: Request, call_next):
+        store.end_bookings(format_datetime(now()))
+        return await call_next(request)
+
     def existing_resource(resource_id: str) -> dict:
         resource = store.get_resource(resource_id)
         if resource is None:
@@ -98,25 +147,25 @@ def create_app(db_path: str, admin_token: str, test_mode: bool) -> FastAPI:
         body = require_object(await read_json(request))
         resource_id = parse_resource_id(require_str(body, "id"))
         name = require_str(body, "name")
-        if not store.create_resource(resource_id, name):
+        if not store.create_resource(resource_id, name, at()):
             raise HTTPException(status_code=409, detail="resource already exists")
         return {"id": resource_id, "name": name}
 
     @app.get("/resources")
-    async def list_resources() -> list:
-        return store.list_resources()
+    async def list_resources(request: Request) -> dict:
+        return paginated(request, store.resource_page)
 
     @app.patch("/resources/{resource_id}", dependencies=[Depends(admin)])
     async def rename_resource(resource_id: str, request: Request) -> dict:
         existing_resource(resource_id)
         name = require_str(require_object(await read_json(request)), "name")
-        store.rename_resource(resource_id, name)
+        store.rename_resource(resource_id, name, at())
         return {"id": resource_id, "name": name}
 
     @app.delete("/resources/{resource_id}", dependencies=[Depends(admin)])
     async def delete_resource(resource_id: str) -> dict:
         existing_resource(resource_id)
-        store.delete_resource(resource_id)
+        store.delete_resource(resource_id, at())
         return {"affected": []}
 
     # settings
@@ -127,26 +176,26 @@ def create_app(db_path: str, admin_token: str, test_mode: bool) -> FastAPI:
     @app.put("/settings", dependencies=[Depends(admin)])
     async def put_settings(request: Request) -> dict:
         settings = parse_settings(await read_json(request))
-        store.put_settings(settings)
+        store.put_settings(settings, at())
         return {"settings": settings, "affected": []}
 
     # holidays
     @app.get("/holidays")
-    async def list_holidays() -> list:
-        return store.list_holidays()
+    async def list_holidays(request: Request) -> dict:
+        return paginated(request, store.holiday_page)
 
     @app.post("/holidays", status_code=201, dependencies=[Depends(admin)])
     async def create_holiday(request: Request) -> dict:
         body = require_object(await read_json(request))
         day = parse_date(require_str(body, "date"))
         name = require_str(body, "name")
-        if not store.create_holiday(day, name):
+        if not store.create_holiday(day, name, at()):
             raise HTTPException(status_code=409, detail="holiday already exists")
         return {"holiday": {"date": day, "name": name}, "affected": []}
 
     @app.delete("/holidays/{day}", status_code=204, dependencies=[Depends(admin)])
     async def delete_holiday(day: str) -> Response:
-        if not store.delete_holiday(parse_date(day)):
+        if not store.delete_holiday(parse_date(day), at()):
             raise not_found("holiday")
         return Response(status_code=204)
 
@@ -160,7 +209,7 @@ def create_app(db_path: str, admin_token: str, test_mode: bool) -> FastAPI:
         if start >= end:
             raise bad("start must be before end")
         reason = require_str(body, "reason") if "reason" in body else ""
-        closure = store.create_closure(resource_id, format_datetime(start), format_datetime(end), reason)
+        closure = store.create_closure(resource_id, format_datetime(start), format_datetime(end), reason, at())
         return {"closure": closure, "affected": []}
 
     @app.get("/resources/{resource_id}/closures")
@@ -170,7 +219,7 @@ def create_app(db_path: str, admin_token: str, test_mode: bool) -> FastAPI:
 
     @app.delete("/resources/{resource_id}/closures/{closure_id}", status_code=204, dependencies=[Depends(admin)])
     async def delete_closure(resource_id: str, closure_id: str) -> Response:
-        if not closure_id.isdigit() or not store.delete_closure(resource_id, int(closure_id)):
+        if not store.delete_closure(resource_id, closure_id, at()):
             raise not_found("closure")
         return Response(status_code=204)
 
@@ -187,52 +236,49 @@ def create_app(db_path: str, admin_token: str, test_mode: bool) -> FastAPI:
         if start.date() != end.date():
             raise bad("start and end must be on the same date")
         existing_resource(resource_id)
-        settings = store.get_settings()
-        error = booking_error(
-            start, end, clock.now(settings["timezone"]), settings, store.is_holiday(start.date().isoformat())
-        )
+        current = now()
+        error = booking_error(start, end, current, store.get_settings(), store.is_holiday(start.date().isoformat()))
         if error:
             raise bad(error)
-        booking = store.create_booking(resource_id, user_id, format_datetime(start), format_datetime(end))
+        booking = store.create_booking(
+            resource_id, user_id, format_datetime(start), format_datetime(end), format_instant(current)
+        )
         if booking is None:
             raise HTTPException(status_code=409, detail="time overlaps a booking or closure of the resource")
         return booking
 
     @app.get("/bookings", dependencies=[Depends(admin)])
-    async def list_bookings(request: Request) -> list:
-        where, params = "", ()
+    async def list_bookings(request: Request) -> dict:
+        where, params = date_filters(request, "start")
         if "resource_id" in request.query_params:
-            where, params = " AND resource_id = ?", (request.query_params["resource_id"],)
-        if "from" in request.query_params:
-            where += " AND substr(start, 1, 10) >= ?"
-            params += (parse_date(request.query_params["from"], "from"),)
-        if "to" in request.query_params:
-            where += " AND substr(start, 1, 10) <= ?"
-            params += (parse_date(request.query_params["to"], "to"),)
-        return store.list_bookings(where, params)
+            where, params = where + " AND resource_id = ?", params + (request.query_params["resource_id"],)
+        return paginated(request, lambda page, size: store.booking_page(where, params, page, size))
 
     @app.get("/me/bookings")
     async def my_bookings(request: Request) -> list:
-        return store.list_bookings(
-            " AND user_id = ? AND status = 'active' AND end > ?", (user(request), format_datetime(now()))
-        )
+        return store.list_bookings(" AND user_id = ?", (user(request),))
 
-    @app.delete("/bookings/{booking_id}")
-    async def cancel_booking(booking_id: str, request: Request) -> dict:
-        by_admin = is_admin(request)
-        user_id = "" if by_admin else user(request)
-        booking = store.get_booking(int(booking_id)) if BOOKING_ID_RE.fullmatch(booking_id) else None
-        if booking is None or not (by_admin or booking["user_id"] == user_id):
+    @app.delete("/bookings/{booking_id}", status_code=204)
+    async def cancel_booking(booking_id: str, request: Request) -> Response:
+        user_id = None if is_admin(request) else user(request)
+        if not store.cancel_booking(booking_id, user_id, at()):
             raise not_found("booking")
-        current = now()
-        # The nearest slot boundary at or after now; the store keeps it within the booking.
-        new_end = current + timedelta(minutes=-current.minute % SLOT_MINUTES)
-        result = store.cancel_or_shorten(
-            booking["id"], format_datetime(current), format_datetime(new_end), "admin" if by_admin else "user"
-        )
-        if result is None:
-            raise HTTPException(status_code=409, detail="booking has already ended or been cancelled")
-        return result
+        return Response(status_code=204)
+
+    # log
+    @app.get("/logs", dependencies=[Depends(admin)])
+    async def list_logs(request: Request) -> dict:
+        query = request.query_params
+        where, params = date_filters(request, "at")
+        if "type" in query:
+            if query["type"] not in LOG_TYPES:
+                raise bad(f"type must be one of: {', '.join(LOG_TYPES)}")
+            where, params = where + " AND type = ?", params + (query["type"],)
+        if "booking_id" in query:
+            where, params = where + " AND booking_id = ?", params + (parse_uuid(query["booking_id"], "booking_id"),)
+        if "resource_id" in query:
+            where, params = where + " AND resource_id = ?", params + (query["resource_id"],)
+        return paginated(request, lambda page, size: store.log_page(where, params, page, size))
 
     # availability
     @app.get("/resources/{resource_id}/availability")
@@ -240,12 +286,11 @@ def create_app(db_path: str, admin_token: str, test_mode: bool) -> FastAPI:
         existing_resource(resource_id)
         day_text = parse_date(request.query_params.get("date"))
         day = date.fromisoformat(day_text)
-        settings = store.get_settings()
         busy = [
             (datetime.fromisoformat(c["start"]), datetime.fromisoformat(c["end"]))
             for c in store.busy_between(resource_id, f"{day_text}T00:00", f"{day_text}T24:00")
         ]
-        free = free_intervals(day, clock.now(settings["timezone"]), settings, store.is_holiday(day_text), busy)
+        free = free_intervals(day, now(), store.get_settings(), store.is_holiday(day_text), busy)
         return {"date": day_text, "free": free}
 
     return app

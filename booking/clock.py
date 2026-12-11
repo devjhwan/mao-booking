@@ -11,4 +11,4 @@ class Clock:
     def now(self, timezone: str) -> datetime:
         if self.fixed is not None:
             return self.fixed
-        return datetime.now(ZoneInfo(timezone)).replace(tzinfo=None, second=0, microsecond=0)
+        return datetime.now(ZoneInfo(timezone)).replace(tzinfo=None, microsecond=0)

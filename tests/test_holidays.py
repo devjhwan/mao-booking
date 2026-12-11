@@ -10,19 +10,19 @@ def test_create_list_delete(client):
         assert r.json() == {"holiday": {"date": day, "name": f"H {day}"}, "affected": []}
     r = client.get("/holidays")
     assert r.status_code == 200
-    assert [h["date"] for h in r.json()] == ["2026-01-01", "2026-09-25", "2026-12-25"]
+    assert [h["date"] for h in r.json()["contents"]] == ["2026-01-01", "2026-09-25", "2026-12-25"]
 
     r = client.delete("/holidays/2026-09-25", headers=ADMIN)
     assert r.status_code == 204
     assert r.content == b""
-    assert [h["date"] for h in client.get("/holidays").json()] == ["2026-01-01", "2026-12-25"]
+    assert [h["date"] for h in client.get("/holidays").json()["contents"]] == ["2026-01-01", "2026-12-25"]
 
 
 def test_duplicate(client):
     client.post("/holidays", json={"date": "2026-12-25", "name": "A"}, headers=ADMIN)
     r = client.post("/holidays", json={"date": "2026-12-25", "name": "B"}, headers=ADMIN)
     assert r.status_code == 409
-    assert client.get("/holidays").json() == [{"date": "2026-12-25", "name": "A"}]
+    assert client.get("/holidays").json()["contents"] == [{"date": "2026-12-25", "name": "A"}]
 
 
 @pytest.mark.parametrize(
@@ -41,7 +41,7 @@ def test_invalid(client, body):
     r = client.post("/holidays", json=body, headers=ADMIN)
     assert r.status_code == 400
     assert isinstance(r.json()["detail"], str)
-    assert client.get("/holidays").json() == []
+    assert client.get("/holidays").json()["contents"] == []
 
 
 def test_delete_unknown(client):

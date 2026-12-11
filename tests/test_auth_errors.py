@@ -26,7 +26,7 @@ def test_admin_endpoints_need_token(client, method, path, body, headers):
     r = client.request(method, path, json=body, headers=headers)
     assert r.status_code == 401
     assert isinstance(r.json()["detail"], str)
-    assert client.get("/resources").json() == [{"id": "a", "name": "A"}]
+    assert client.get("/resources").json()["contents"] == [{"id": "a", "name": "A"}]
 
 
 @pytest.mark.parametrize(

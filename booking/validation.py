@@ -1,6 +1,7 @@
 """Parsing of request input. Every failure raises a 400 with a string detail."""
 
 import re
+from collections.abc import Mapping
 from datetime import date, datetime
 from zoneinfo import available_timezones
 
@@ -10,6 +11,8 @@ DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 TIME_RE = re.compile(r"[0-9]{2}:[0-9]{2}")
 DATETIME_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}")
 RESOURCE_ID_RE = re.compile(r"[a-z0-9-]+")
+UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.IGNORECASE)
+MAX_PAGE_SIZE = 100
 WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 WINDOW_UNITS = ("day", "week", "month")
 
@@ -79,6 +82,31 @@ def parse_slot_datetime(value: object, field: str) -> datetime:
 
 def format_datetime(value: datetime) -> str:
     return value.strftime("%Y-%m-%dT%H:%M")
+
+
+def format_instant(value: datetime) -> str:
+    return value.strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def parse_uuid(value: str, field: str) -> str:
+    if not UUID_RE.fullmatch(value):
+        raise bad(f"{field} must be a UUID")
+    return value.lower()
+
+
+def _parse_number(query: Mapping[str, str], field: str, default: int, maximum: int | None) -> int:
+    if field not in query:
+        return default
+    value = query[field]
+    if not value.isascii() or not value.isdigit() or not 1 <= int(value) <= (maximum or int(value)):
+        limit = f"1 to {maximum}" if maximum else "1 or more"
+        raise bad(f"{field} must be an integer from {limit}")
+    return int(value)
+
+
+def parse_page(query: Mapping[str, str]) -> tuple[int, int]:
+    """page (from 1, default 1) and size (1 to 100, default 20) of a paginated list."""
+    return _parse_number(query, "page", 1, None), _parse_number(query, "size", 20, MAX_PAGE_SIZE)
 
 
 def _minutes(value: object, where: str, allow_end_of_day: bool) -> int:
