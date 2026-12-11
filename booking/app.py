@@ -177,7 +177,10 @@ def create_app(db_path: str, admin_token: str, test_mode: bool) -> FastAPI:
     async def put_settings(request: Request) -> dict:
         settings = parse_settings(await read_json(request))
         # The clock keeps its instant; from now on it is read in the new timezone.
-        current = clock.now(settings["timezone"])
+        try:
+            current = clock.now(settings["timezone"])
+        except OverflowError:
+            raise bad("the current time is outside the calendar in this timezone")
         affected = store.put_settings(settings, format_instant(current), format_datetime(current))
         return {"settings": settings, "affected": affected}
 
