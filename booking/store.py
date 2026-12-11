@@ -27,20 +27,39 @@ CREATE TABLE IF NOT EXISTS closures (
     end TEXT NOT NULL,
     reason TEXT NOT NULL
 );
+"""
+
+BOOKINGS_TABLE = """
+-- Bookings outlive their resource and keep its last name; AUTOINCREMENT never reuses an id.
+-- resource_deleted marks bookings of a deleted resource, so a new resource with its id starts empty.
 CREATE TABLE IF NOT EXISTS bookings (
-    id INTEGER PRIMARY KEY,
-    resource_id TEXT NOT NULL REFERENCES resources(id) ON DELETE CASCADE,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    resource_id TEXT NOT NULL,
+    resource_name TEXT NOT NULL,
     user_id TEXT NOT NULL,
     start TEXT NOT NULL,
     end TEXT NOT NULL,
     status TEXT NOT NULL,
-    cancel_reason TEXT
-);
+    cancel_reason TEXT,
+    resource_deleted INTEGER NOT NULL DEFAULT 0
+)
 """
 
-BOOKING_COLUMNS = (
-    "b.id, b.resource_id, r.name AS resource_name, b.user_id, b.start, b.end, b.status, b.cancel_reason"
-)
+SCHEMA += BOOKINGS_TABLE
+
+BOOKING_COLUMNS = "id, resource_id, resource_name, user_id, start, end, status, cancel_reason"
+
+# Databases created before bookings got their own resource_name: rebuilt without the cascade.
+MIGRATE_BOOKINGS = f"""
+BEGIN;
+ALTER TABLE bookings RENAME TO bookings_old;
+{BOOKINGS_TABLE};
+INSERT INTO bookings (id, resource_id, resource_name, user_id, start, end, status, cancel_reason)
+    SELECT b.id, b.resource_id, r.name, b.user_id, b.start, b.end, b.status, b.cancel_reason
+    FROM bookings_old b JOIN resources r ON r.id = b.resource_id;
+DROP TABLE bookings_old;
+COMMIT;
+"""
 
 
 class Store:
@@ -52,6 +71,9 @@ class Store:
         # Serialises check-then-write sequences that must be atomic, such as creating a booking.
         self.lock = threading.Lock()
         with self.conn:
+            columns = [r["name"] for r in self.conn.execute("PRAGMA table_info(bookings)")]
+            if columns and "resource_name" not in columns:
+                self.conn.executescript(MIGRATE_BOOKINGS)
             self.conn.executescript(SCHEMA)
             self.conn.execute(
                 "INSERT OR IGNORE INTO settings (id, data) VALUES (1, ?)",
@@ -92,10 +114,15 @@ class Store:
     def rename_resource(self, resource_id: str, name: str) -> None:
         with self.conn:
             self.conn.execute("UPDATE resources SET name = ? WHERE id = ?", (name, resource_id))
+            self.conn.execute(
+                "UPDATE bookings SET resource_name = ? WHERE resource_id = ? AND NOT resource_deleted",
+                (name, resource_id),
+            )
 
     def delete_resource(self, resource_id: str) -> None:
         with self.conn:
             self.conn.execute("DELETE FROM resources WHERE id = ?", (resource_id,))
+            self.conn.execute("UPDATE bookings SET resource_deleted = 1 WHERE resource_id = ?", (resource_id,))
 
     # holidays
     def list_holidays(self) -> list[dict]:
@@ -130,7 +157,7 @@ class Store:
         rows = self.conn.execute(
             "SELECT start, end FROM closures WHERE resource_id = ? AND start < ? AND end > ?"
             " UNION ALL SELECT start, end FROM bookings"
-            " WHERE resource_id = ? AND status = 'active' AND start < ? AND end > ?",
+            " WHERE resource_id = ? AND NOT resource_deleted AND status = 'active' AND start < ? AND end > ?",
             (resource_id, end, start) * 2,
         )
         return [dict(r) for r in rows]
@@ -151,17 +178,39 @@ class Store:
         return cur.rowcount > 0
 
     # bookings
+    def get_booking(self, booking_id: int) -> dict | None:
+        row = self.conn.execute(f"SELECT {BOOKING_COLUMNS} FROM bookings WHERE id = ?", (booking_id,)).fetchone()
+        return dict(row) if row else None
+
+    def list_bookings(self, where: str = "", params: tuple = ()) -> list[dict]:
+        rows = self.conn.execute(f"SELECT {BOOKING_COLUMNS} FROM bookings WHERE 1 {where} ORDER BY start, id", params)
+        return [dict(r) for r in rows]
+
     def create_booking(self, resource_id: str, user_id: str, start: str, end: str) -> dict | None:
         """Inserts an active booking, or returns None if the time is not free."""
         with self.lock, self.conn:
             if self.busy_between(resource_id, start, end):
                 return None
             cur = self.conn.execute(
-                "INSERT INTO bookings (resource_id, user_id, start, end, status) VALUES (?, ?, ?, ?, 'active')",
-                (resource_id, user_id, start, end),
+                "INSERT INTO bookings (resource_id, resource_name, user_id, start, end, status)"
+                " SELECT id, name, ?, ?, ?, 'active' FROM resources WHERE id = ?",
+                (user_id, start, end, resource_id),
             )
-            row = self.conn.execute(
-                f"SELECT {BOOKING_COLUMNS} FROM bookings b JOIN resources r ON r.id = b.resource_id WHERE b.id = ?",
-                (cur.lastrowid,),
-            ).fetchone()
-        return dict(row)
+        return self.get_booking(cur.lastrowid)
+
+    def cancel_or_shorten(self, booking_id: int, now: str, new_end: str, reason: str) -> dict | None:
+        """Cancels the booking if it has not started, else moves its end to new_end (cancelling it if that
+        is its start). Returns None if the booking is cancelled or has ended."""
+        with self.lock, self.conn:
+            booking = self.get_booking(booking_id)
+            if booking["status"] != "active" or booking["end"] <= now:
+                return None
+            if now < booking["start"] or new_end <= booking["start"]:
+                self.conn.execute(
+                    "UPDATE bookings SET status = 'cancelled', cancel_reason = ? WHERE id = ?", (reason, booking_id)
+                )
+            else:
+                self.conn.execute(
+                    "UPDATE bookings SET end = ? WHERE id = ?", (min(new_end, booking["end"]), booking_id)
+                )
+        return self.get_booking(booking_id)
