@@ -2,6 +2,7 @@
 
 import json
 import sqlite3
+import threading
 from pathlib import Path
 
 from booking.validation import DEFAULT_SETTINGS
@@ -26,7 +27,20 @@ CREATE TABLE IF NOT EXISTS closures (
     end TEXT NOT NULL,
     reason TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS bookings (
+    id INTEGER PRIMARY KEY,
+    resource_id TEXT NOT NULL REFERENCES resources(id) ON DELETE CASCADE,
+    user_id TEXT NOT NULL,
+    start TEXT NOT NULL,
+    end TEXT NOT NULL,
+    status TEXT NOT NULL,
+    cancel_reason TEXT
+);
 """
+
+BOOKING_COLUMNS = (
+    "b.id, b.resource_id, r.name AS resource_name, b.user_id, b.start, b.end, b.status, b.cancel_reason"
+)
 
 
 class Store:
@@ -35,6 +49,8 @@ class Store:
         self.conn = sqlite3.connect(path, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys = ON")
+        # Serialises check-then-write sequences that must be atomic, such as creating a booking.
+        self.lock = threading.Lock()
         with self.conn:
             self.conn.executescript(SCHEMA)
             self.conn.execute(
@@ -44,7 +60,7 @@ class Store:
 
     def reset(self) -> None:
         with self.conn:
-            for table in ("closures", "holidays", "resources"):
+            for table in ("bookings", "closures", "holidays", "resources"):
                 self.conn.execute(f"DELETE FROM {table}")
             self.conn.execute("UPDATE settings SET data = ? WHERE id = 1", (json.dumps(DEFAULT_SETTINGS),))
 
@@ -109,11 +125,13 @@ class Store:
         )
         return [dict(r) for r in rows]
 
-    def closures_on(self, resource_id: str, day: str) -> list[dict]:
-        """Closures of the resource that overlap the date YYYY-MM-DD."""
+    def busy_between(self, resource_id: str, start: str, end: str) -> list[dict]:
+        """Closures and active bookings of the resource that overlap [start, end)."""
         rows = self.conn.execute(
-            "SELECT start, end FROM closures WHERE resource_id = ? AND start < ? AND end > ?",
-            (resource_id, f"{day}T24:00", f"{day}T00:00"),
+            "SELECT start, end FROM closures WHERE resource_id = ? AND start < ? AND end > ?"
+            " UNION ALL SELECT start, end FROM bookings"
+            " WHERE resource_id = ? AND status = 'active' AND start < ? AND end > ?",
+            (resource_id, end, start) * 2,
         )
         return [dict(r) for r in rows]
 
@@ -131,3 +149,19 @@ class Store:
                 "DELETE FROM closures WHERE id = ? AND resource_id = ?", (closure_id, resource_id)
             )
         return cur.rowcount > 0
+
+    # bookings
+    def create_booking(self, resource_id: str, user_id: str, start: str, end: str) -> dict | None:
+        """Inserts an active booking, or returns None if the time is not free."""
+        with self.lock, self.conn:
+            if self.busy_between(resource_id, start, end):
+                return None
+            cur = self.conn.execute(
+                "INSERT INTO bookings (resource_id, user_id, start, end, status) VALUES (?, ?, ?, ?, 'active')",
+                (resource_id, user_id, start, end),
+            )
+            row = self.conn.execute(
+                f"SELECT {BOOKING_COLUMNS} FROM bookings b JOIN resources r ON r.id = b.resource_id WHERE b.id = ?",
+                (cur.lastrowid,),
+            ).fetchone()
+        return dict(row)

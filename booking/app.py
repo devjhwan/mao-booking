@@ -7,7 +7,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from booking.availability import free_intervals
+from booking.availability import booking_error, free_intervals
 from booking.clock import Clock
 from booking.store import Store
 from booking.validation import (
@@ -158,6 +158,32 @@ def create_app(db_path: str, admin_token: str, test_mode: bool) -> FastAPI:
             raise not_found("closure")
         return Response(status_code=204)
 
+    # bookings
+    @app.post("/bookings", status_code=201)
+    async def create_booking(request: Request) -> dict:
+        user_id = request.headers.get("x-user-id", "")
+        if not user_id:
+            raise HTTPException(status_code=401, detail="X-User-Id header required")
+        body = require_object(await read_json(request))
+        resource_id = require_str(body, "resource_id")
+        start = parse_slot_datetime(require_str(body, "start"), "start")
+        end = parse_slot_datetime(require_str(body, "end"), "end")
+        if start >= end:
+            raise bad("start must be before end")
+        if start.date() != end.date():
+            raise bad("start and end must be on the same date")
+        existing_resource(resource_id)
+        settings = store.get_settings()
+        error = booking_error(
+            start, end, clock.now(settings["timezone"]), settings, store.is_holiday(start.date().isoformat())
+        )
+        if error:
+            raise bad(error)
+        booking = store.create_booking(resource_id, user_id, format_datetime(start), format_datetime(end))
+        if booking is None:
+            raise HTTPException(status_code=409, detail="time overlaps a booking or closure of the resource")
+        return booking
+
     # availability
     @app.get("/resources/{resource_id}/availability")
     async def availability(resource_id: str, request: Request) -> dict:
@@ -167,7 +193,7 @@ def create_app(db_path: str, admin_token: str, test_mode: bool) -> FastAPI:
         settings = store.get_settings()
         busy = [
             (datetime.fromisoformat(c["start"]), datetime.fromisoformat(c["end"]))
-            for c in store.closures_on(resource_id, day_text)
+            for c in store.busy_between(resource_id, f"{day_text}T00:00", f"{day_text}T24:00")
         ]
         free = free_intervals(day, clock.now(settings["timezone"]), settings, store.is_holiday(day_text), busy)
         return {"date": day_text, "free": free}
