@@ -7,8 +7,11 @@ import json
 import sqlite3
 import threading
 import uuid
+from collections.abc import Callable
+from datetime import date, datetime
 from pathlib import Path
 
+from booking.availability import usable_parts
 from booking.validation import DEFAULT_SETTINGS
 
 SCHEMA = """
@@ -31,16 +34,13 @@ CREATE TABLE IF NOT EXISTS closures (
     end TEXT NOT NULL,
     reason TEXT NOT NULL
 );
--- Bookings outlive their resource and keep its last name.
--- resource_deleted marks bookings of a deleted resource, so a new resource with its id starts empty.
 CREATE TABLE IF NOT EXISTS bookings (
     id TEXT PRIMARY KEY,
     resource_id TEXT NOT NULL,
     resource_name TEXT NOT NULL,
     user_id TEXT NOT NULL,
     start TEXT NOT NULL,
-    end TEXT NOT NULL,
-    resource_deleted INTEGER NOT NULL DEFAULT 0
+    end TEXT NOT NULL
 );
 -- Without AUTOINCREMENT ids restart at 1 once the log is emptied by a reset; entries are never deleted otherwise.
 CREATE TABLE IF NOT EXISTS logs (
@@ -98,12 +98,69 @@ class Store:
         return [dict(r) for r in rows], total
 
     # log
-    def _log(self, at: str, type_: str, actor: str, **fields) -> None:
-        """Writes a log entry; callers run it inside the transaction of the change it records."""
-        self.conn.execute(
-            "INSERT INTO logs (at, type, actor, booking_id, resource_id, data) VALUES (?, ?, ?, ?, ?, ?)",
-            (at, type_, actor, fields.get("booking_id"), fields.get("resource_id"), json.dumps(fields)),
-        )
+    def _log(self, at: str, type_: str, actor: str, cause_id: int | None = None, **fields) -> int:
+        """Writes a log entry and returns its id; callers run it inside the transaction of the change it records."""
+        return self.conn.execute(
+            "INSERT INTO logs (at, type, actor, cause_id, booking_id, resource_id, data) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (at, type_, actor, cause_id, fields.get("booking_id"), fields.get("resource_id"), json.dumps(fields)),
+        ).lastrowid
+
+    def _reshape(self, bookings: list[dict], usable: Callable[[dict], list[list[str]]], cause_id: int, at: str) -> list:
+        """Cuts each booking down to its usable pieces, logging what changed as caused by the admin change `cause_id`.
+        Returns the affected entries of the changed bookings."""
+        affected = []
+        for booking in bookings:
+            pieces = usable(booking)
+            before = [booking["start"], booking["end"]]
+            if pieces == [before]:
+                continue
+            if not pieces:
+                self.conn.execute("DELETE FROM bookings WHERE id = ?", (booking["id"],))
+                self._log(at, "booking.cancelled", "admin", cause_id, **booking_fields(booking))
+                affected.append({"booking_id": booking["id"], "action": "cancelled", "before": before})
+                continue
+            (start, end), *others = pieces
+            self.conn.execute("UPDATE bookings SET start = ?, end = ? WHERE id = ?", (start, end, booking["id"]))
+            kept = {**booking, "start": start, "end": end}
+            change = {"booking_id": booking["id"], "before": before, "after": [start, end]}
+            if not others:
+                self._log(at, "booking.shortened", "admin", cause_id, **booking_fields(kept),
+                          before={"start": before[0], "end": before[1]})
+                affected.append({**change, "action": "shortened"})
+                continue
+            new = [{**booking, "id": str(uuid.uuid4()), "start": s, "end": e} for s, e in others]
+            for piece in new:
+                self.conn.execute(
+                    f"INSERT INTO bookings ({BOOKING_COLUMNS})"
+                    " VALUES (:id, :resource_id, :resource_name, :user_id, :start, :end)",
+                    piece,
+                )
+            new_ids = [piece["id"] for piece in new]
+            self._log(at, "booking.split", "admin", cause_id, **booking_fields(kept),
+                      before={"start": before[0], "end": before[1]}, new_booking_ids=new_ids)
+            for piece in new:
+                self._log(at, "booking.created", "admin", cause_id, **booking_fields(piece))
+            affected.append({**change, "action": "split", "new_booking_ids": new_ids})
+        return affected
+
+    def _usable(self, settings: dict, today: date) -> Callable[[dict], list[list[str]]]:
+        """The usable pieces of a booking under `settings` and the stored holidays and closures."""
+
+        def usable(booking: dict) -> list[list[str]]:
+            closures = [
+                (datetime.fromisoformat(c["start"]), datetime.fromisoformat(c["end"]))
+                for c in self.list_closures(booking["resource_id"])
+            ]
+            return usable_parts(
+                datetime.fromisoformat(booking["start"]),
+                datetime.fromisoformat(booking["end"]),
+                today,
+                settings,
+                self.is_holiday(booking["start"][:10]),
+                closures,
+            )
+
+        return usable
 
     def log_page(self, where: str, params: tuple, page: int, size: int) -> tuple[list[dict], int]:
         rows, total = self.page(
@@ -116,11 +173,17 @@ class Store:
         row = self.conn.execute("SELECT data FROM settings WHERE id = 1").fetchone()
         return json.loads(row["data"])
 
-    def put_settings(self, settings: dict, at: str) -> None:
+    def put_settings(self, settings: dict, at: str, now: str) -> list:
+        """Stores the settings and reshapes every booking under them; `now` is the current time under them,
+        and a booking that has ended by it is cancelled."""
         with self.lock, self.conn:
             before = self.get_settings()
             self.conn.execute("UPDATE settings SET data = ? WHERE id = 1", (json.dumps(settings),))
-            self._log(at, "settings.updated", "admin", before=before, after=settings)
+            cause_id = self._log(at, "settings.updated", "admin", before=before, after=settings)
+            usable = self._usable(settings, date.fromisoformat(now[:10]))
+            return self._reshape(
+                self.list_bookings("", ()), lambda b: [] if b["end"] <= now else usable(b), cause_id, at
+            )
 
     # resources
     def resource_page(self, page: int, size: int) -> tuple[list[dict], int]:
@@ -143,31 +206,32 @@ class Store:
         with self.lock, self.conn:
             before = self.get_resource(resource_id)["name"]
             self.conn.execute("UPDATE resources SET name = ? WHERE id = ?", (name, resource_id))
-            self.conn.execute(
-                "UPDATE bookings SET resource_name = ? WHERE resource_id = ? AND NOT resource_deleted",
-                (name, resource_id),
-            )
+            self.conn.execute("UPDATE bookings SET resource_name = ? WHERE resource_id = ?", (name, resource_id))
             self._log(at, "resource.renamed", "admin", resource_id=resource_id, before_name=before, after_name=name)
 
-    def delete_resource(self, resource_id: str, at: str) -> None:
+    def delete_resource(self, resource_id: str, at: str) -> list:
+        """Deletes the resource and cancels all its bookings."""
         with self.lock, self.conn:
             name = self.get_resource(resource_id)["name"]
             self.conn.execute("DELETE FROM resources WHERE id = ?", (resource_id,))
-            self.conn.execute("UPDATE bookings SET resource_deleted = 1 WHERE resource_id = ?", (resource_id,))
-            self._log(at, "resource.deleted", "admin", resource_id=resource_id, name=name)
+            cause_id = self._log(at, "resource.deleted", "admin", resource_id=resource_id, name=name)
+            bookings = self.list_bookings(" AND resource_id = ?", (resource_id,))
+            return self._reshape(bookings, lambda b: [], cause_id, at)
 
     # holidays
     def holiday_page(self, page: int, size: int) -> tuple[list[dict], int]:
         return self.page("SELECT date, name FROM holidays", (), "date", page, size)
 
-    def create_holiday(self, day: str, name: str, at: str) -> bool:
+    def create_holiday(self, day: str, name: str, at: str, today: date) -> list | None:
+        """Adds the holiday and reshapes the bookings on its date. None if the date already is a holiday."""
         try:
-            with self.conn:
+            with self.lock, self.conn:
                 self.conn.execute("INSERT INTO holidays (date, name) VALUES (?, ?)", (day, name))
-                self._log(at, "holiday.added", "admin", date=day, name=name)
+                cause_id = self._log(at, "holiday.added", "admin", date=day, name=name)
+                bookings = self.list_bookings(" AND substr(start, 1, 10) = ?", (day,))
+                return self._reshape(bookings, self._usable(self.get_settings(), today), cause_id, at)
         except sqlite3.IntegrityError:
-            return False
-        return True
+            return None
 
     def is_holiday(self, day: str) -> bool:
         return self.conn.execute("SELECT 1 FROM holidays WHERE date = ?", (day,)).fetchone() is not None
@@ -193,19 +257,23 @@ class Store:
         rows = self.conn.execute(
             "SELECT start, end FROM closures WHERE resource_id = ? AND start < ? AND end > ?"
             " UNION ALL SELECT start, end FROM bookings"
-            " WHERE resource_id = ? AND NOT resource_deleted AND start < ? AND end > ?",
+            " WHERE resource_id = ? AND start < ? AND end > ?",
             (resource_id, end, start) * 2,
         )
         return [dict(r) for r in rows]
 
-    def create_closure(self, resource_id: str, start: str, end: str, reason: str, at: str) -> dict:
+    def create_closure(
+        self, resource_id: str, start: str, end: str, reason: str, at: str, today: date
+    ) -> tuple[dict, list]:
+        """Adds the closure and reshapes the bookings of its resource; returns it and the affected entries."""
         closure = {"id": str(uuid.uuid4()), "resource_id": resource_id, "start": start, "end": end, "reason": reason}
-        with self.conn:
+        with self.lock, self.conn:
             self.conn.execute(
                 f"INSERT INTO closures ({CLOSURE_COLUMNS}) VALUES (:id, :resource_id, :start, :end, :reason)", closure
             )
-            self._log(at, "closure.added", "admin", **closure_fields(closure))
-        return closure
+            cause_id = self._log(at, "closure.added", "admin", **closure_fields(closure))
+            bookings = self.list_bookings(" AND resource_id = ?", (resource_id,))
+            return closure, self._reshape(bookings, self._usable(self.get_settings(), today), cause_id, at)
 
     def delete_closure(self, resource_id: str, closure_id: str, at: str) -> bool:
         with self.lock, self.conn:

@@ -43,7 +43,9 @@ def test_default(client):
     assert r.json() == DEFAULT
 
 
-@pytest.mark.parametrize("window", [None, {"unit": "day", "amount": 1}, {"unit": "month", "amount": 3}, VALID["booking_window"]])
+@pytest.mark.parametrize("window", [None, {"unit": "day", "amount": 1}, {"unit": "month", "amount": 3}, VALID["booking_window"],
+                                    {"unit": "day", "amount": 365}, {"unit": "week", "amount": 52},
+                                    {"unit": "month", "amount": 12}])
 def test_put_replaces_whole(client, window):
     settings = {**VALID, "booking_window": window}
     r = client.put("/settings", json=settings, headers=ADMIN)
@@ -91,6 +93,9 @@ INVALID = [
     (("open_on_holidays",), "yes"),
     (("booking_window",), {"unit": "year", "amount": 1}),
     (("booking_window",), {"unit": "day", "amount": 0}),
+    (("booking_window",), {"unit": "day", "amount": 366}),
+    (("booking_window",), {"unit": "week", "amount": 53}),
+    (("booking_window",), {"unit": "month", "amount": 13}),
     (("booking_window",), {"unit": "day", "amount": 1.5}),
     (("booking_window",), {"unit": "day", "amount": True}),
     (("booking_window",), {"unit": "day"}),

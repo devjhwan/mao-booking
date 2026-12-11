@@ -14,7 +14,8 @@ RESOURCE_ID_RE = re.compile(r"[a-z0-9-]+")
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.IGNORECASE)
 MAX_PAGE_SIZE = 100
 WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
-WINDOW_UNITS = ("day", "week", "month")
+# The booking window reaches at most one year ahead.
+MAX_WINDOW = {"day": 365, "week": 52, "month": 12}
 
 DEFAULT_SETTINGS = {
     "timezone": "Asia/Seoul",
@@ -147,12 +148,15 @@ def _parse_booking_window(value: object) -> dict | None:
     if (
         not isinstance(value, dict)
         or set(value) != {"unit", "amount"}
-        or value["unit"] not in WINDOW_UNITS
+        or value["unit"] not in MAX_WINDOW
         or not isinstance(value["amount"], int)
         or isinstance(value["amount"], bool)
-        or value["amount"] < 1
+        or not 1 <= value["amount"] <= MAX_WINDOW[value["unit"]]
     ):
-        raise bad('booking_window must be null or {"unit": "day"|"week"|"month", "amount": integer >= 1}')
+        raise bad(
+            'booking_window must be null or {"unit": "day"|"week"|"month", "amount": integer from 1},'
+            " at most 365 days, 52 weeks or 12 months"
+        )
     return {"unit": value["unit"], "amount": value["amount"]}
 
 

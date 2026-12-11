@@ -133,8 +133,9 @@ def create_app(db_path: str, admin_token: str, test_mode: bool) -> FastAPI:
         @app.put("/test/clock", dependencies=[Depends(admin)])
         async def set_clock(request: Request) -> dict:
             body = require_object(await read_json(request))
-            clock.fixed = parse_datetime(body.get("now"), "now")
-            return {"now": format_datetime(clock.fixed)}
+            local = parse_datetime(body.get("now"), "now")
+            clock.fix(local, store.get_settings()["timezone"])
+            return {"now": format_datetime(local)}
 
         @app.post("/test/reset", dependencies=[Depends(admin)])
         async def reset() -> dict:
@@ -165,8 +166,7 @@ def create_app(db_path: str, admin_token: str, test_mode: bool) -> FastAPI:
     @app.delete("/resources/{resource_id}", dependencies=[Depends(admin)])
     async def delete_resource(resource_id: str) -> dict:
         existing_resource(resource_id)
-        store.delete_resource(resource_id, at())
-        return {"affected": []}
+        return {"affected": store.delete_resource(resource_id, at())}
 
     # settings
     @app.get("/settings")
@@ -176,8 +176,10 @@ def create_app(db_path: str, admin_token: str, test_mode: bool) -> FastAPI:
     @app.put("/settings", dependencies=[Depends(admin)])
     async def put_settings(request: Request) -> dict:
         settings = parse_settings(await read_json(request))
-        store.put_settings(settings, at())
-        return {"settings": settings, "affected": []}
+        # The clock keeps its instant; from now on it is read in the new timezone.
+        current = clock.now(settings["timezone"])
+        affected = store.put_settings(settings, format_instant(current), format_datetime(current))
+        return {"settings": settings, "affected": affected}
 
     # holidays
     @app.get("/holidays")
@@ -189,9 +191,11 @@ def create_app(db_path: str, admin_token: str, test_mode: bool) -> FastAPI:
         body = require_object(await read_json(request))
         day = parse_date(require_str(body, "date"))
         name = require_str(body, "name")
-        if not store.create_holiday(day, name, at()):
+        current = now()
+        affected = store.create_holiday(day, name, format_instant(current), current.date())
+        if affected is None:
             raise HTTPException(status_code=409, detail="holiday already exists")
-        return {"holiday": {"date": day, "name": name}, "affected": []}
+        return {"holiday": {"date": day, "name": name}, "affected": affected}
 
     @app.delete("/holidays/{day}", status_code=204, dependencies=[Depends(admin)])
     async def delete_holiday(day: str) -> Response:
@@ -209,8 +213,11 @@ def create_app(db_path: str, admin_token: str, test_mode: bool) -> FastAPI:
         if start >= end:
             raise bad("start must be before end")
         reason = require_str(body, "reason") if "reason" in body else ""
-        closure = store.create_closure(resource_id, format_datetime(start), format_datetime(end), reason, at())
-        return {"closure": closure, "affected": []}
+        current = now()
+        closure, affected = store.create_closure(
+            resource_id, format_datetime(start), format_datetime(end), reason, format_instant(current), current.date()
+        )
+        return {"closure": closure, "affected": affected}
 
     @app.get("/resources/{resource_id}/closures")
     async def list_closures(resource_id: str) -> list:

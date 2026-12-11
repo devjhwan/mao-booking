@@ -1,5 +1,5 @@
-"""A resource created with the id of a deleted one starts empty, as it did before bookings were kept on
-deletion (its closures are removed too). Kept bookings of the deleted resource must not occupy its time."""
+"""A resource created with the id of a deleted one starts empty: deletion cancels the deleted resource's
+bookings and removes its closures."""
 
 from conftest import ADMIN
 from test_availability import free, set_now
