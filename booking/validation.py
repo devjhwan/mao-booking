@@ -1,0 +1,169 @@
+"""Parsing of request input. Every failure raises a 400 with a string detail."""
+
+import re
+from datetime import date, datetime
+from zoneinfo import available_timezones
+
+from fastapi import HTTPException
+
+DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+TIME_RE = re.compile(r"\d{2}:\d{2}")
+DATETIME_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}")
+RESOURCE_ID_RE = re.compile(r"[a-z0-9-]+")
+WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+WINDOW_UNITS = ("day", "week", "month")
+
+DEFAULT_SETTINGS = {
+    "timezone": "Asia/Seoul",
+    "weekly": {
+        **{day: [["08:00", "18:00"]] for day in WEEKDAYS[:5]},
+        "sat": [],
+        "sun": [],
+    },
+    "date_overrides": {},
+    "open_on_holidays": False,
+    "booking_window": None,
+}
+
+
+def bad(detail: str) -> HTTPException:
+    return HTTPException(status_code=400, detail=detail)
+
+
+def require_object(body: object) -> dict:
+    if not isinstance(body, dict):
+        raise bad("request body must be a JSON object")
+    return body
+
+
+def require_str(body: dict, field: str) -> str:
+    if field not in body:
+        raise bad(f"missing field: {field}")
+    value = body[field]
+    if not isinstance(value, str):
+        raise bad(f"{field} must be a string")
+    return value
+
+
+def parse_resource_id(value: object) -> str:
+    if not isinstance(value, str) or not RESOURCE_ID_RE.fullmatch(value):
+        raise bad("id must be non-empty and use only a-z, 0-9 and '-'")
+    return value
+
+
+def parse_date(value: object, field: str = "date") -> str:
+    if isinstance(value, str) and DATE_RE.fullmatch(value):
+        try:
+            date.fromisoformat(value)
+            return value
+        except ValueError:
+            pass
+    raise bad(f"{field} must be a valid date YYYY-MM-DD")
+
+
+def parse_datetime(value: object, field: str) -> datetime:
+    if isinstance(value, str) and DATETIME_RE.fullmatch(value):
+        try:
+            return datetime.strptime(value, "%Y-%m-%dT%H:%M")
+        except ValueError:
+            pass
+    raise bad(f"{field} must be a valid date-time YYYY-MM-DDTHH:MM")
+
+
+def parse_slot_datetime(value: object, field: str) -> datetime:
+    parsed = parse_datetime(value, field)
+    if parsed.minute % 15:
+        raise bad(f"{field} must be on a 15-minute boundary")
+    return parsed
+
+
+def format_datetime(value: datetime) -> str:
+    return value.strftime("%Y-%m-%dT%H:%M")
+
+
+def _minutes(value: object, where: str, allow_end_of_day: bool) -> int:
+    if not isinstance(value, str) or not TIME_RE.fullmatch(value):
+        raise bad(f"{where}: time must be HH:MM")
+    hours, minutes = int(value[:2]), int(value[3:])
+    if value == "24:00" and allow_end_of_day:
+        return 24 * 60
+    if hours > 23 or minutes > 59:
+        raise bad(f"{where}: invalid time {value}")
+    if minutes % 15:
+        raise bad(f"{where}: {value} is not on a 15-minute boundary")
+    return hours * 60 + minutes
+
+
+def _parse_intervals(value: object, where: str) -> list[list[str]]:
+    if not isinstance(value, list):
+        raise bad(f"{where}: must be a list of [start, end] intervals")
+    spans = []
+    for interval in value:
+        if not isinstance(interval, list) or len(interval) != 2:
+            raise bad(f"{where}: each interval must be [start, end]")
+        start = _minutes(interval[0], where, allow_end_of_day=False)
+        end = _minutes(interval[1], where, allow_end_of_day=True)
+        if start >= end:
+            raise bad(f"{where}: interval start must be before its end")
+        spans.append((start, end))
+    spans.sort()
+    for (_, prev_end), (next_start, _) in zip(spans, spans[1:]):
+        if next_start < prev_end:
+            raise bad(f"{where}: intervals overlap")
+    return [list(interval) for interval in value]
+
+
+def _parse_booking_window(value: object) -> dict | None:
+    if value is None:
+        return None
+    if (
+        not isinstance(value, dict)
+        or set(value) != {"unit", "amount"}
+        or value["unit"] not in WINDOW_UNITS
+        or not isinstance(value["amount"], int)
+        or isinstance(value["amount"], bool)
+        or value["amount"] < 1
+    ):
+        raise bad('booking_window must be null or {"unit": "day"|"week"|"month", "amount": integer >= 1}')
+    return {"unit": value["unit"], "amount": value["amount"]}
+
+
+def parse_settings(body: object) -> dict:
+    body = require_object(body)
+    missing = set(DEFAULT_SETTINGS) - set(body)
+    if missing:
+        raise bad(f"missing field: {sorted(missing)[0]}")
+    unknown = set(body) - set(DEFAULT_SETTINGS)
+    if unknown:
+        raise bad(f"unknown field: {sorted(unknown)[0]}")
+
+    timezone = body["timezone"]
+    if not isinstance(timezone, str) or timezone not in available_timezones():
+        raise bad("timezone must be a valid IANA time zone name")
+
+    weekly = body["weekly"]
+    if not isinstance(weekly, dict):
+        raise bad("weekly must be an object")
+    for day in WEEKDAYS:
+        if day not in weekly:
+            raise bad(f"weekly: missing day {day}")
+    if set(weekly) - set(WEEKDAYS):
+        raise bad(f"weekly: unknown day {sorted(set(weekly) - set(WEEKDAYS))[0]}")
+
+    overrides = body["date_overrides"]
+    if not isinstance(overrides, dict):
+        raise bad("date_overrides must be an object")
+
+    if not isinstance(body["open_on_holidays"], bool):
+        raise bad("open_on_holidays must be a boolean")
+
+    return {
+        "timezone": timezone,
+        "weekly": {day: _parse_intervals(weekly[day], f"weekly.{day}") for day in WEEKDAYS},
+        "date_overrides": {
+            parse_date(day, "date_overrides key"): _parse_intervals(intervals, f"date_overrides.{day}")
+            for day, intervals in sorted(overrides.items())
+        },
+        "open_on_holidays": body["open_on_holidays"],
+        "booking_window": _parse_booking_window(body["booking_window"]),
+    }
