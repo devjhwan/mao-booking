@@ -109,11 +109,11 @@ class Store:
         )
         return [dict(r) for r in rows]
 
-    def closures_between(self, resource_id: str, start: str, end: str) -> list[dict]:
-        """Closures of the resource that overlap [start, end)."""
+    def closures_on(self, resource_id: str, day: str) -> list[dict]:
+        """Closures of the resource that overlap the date YYYY-MM-DD."""
         rows = self.conn.execute(
             "SELECT start, end FROM closures WHERE resource_id = ? AND start < ? AND end > ?",
-            (resource_id, end, start),
+            (resource_id, f"{day}T24:00", f"{day}T00:00"),
         )
         return [dict(r) for r in rows]
 

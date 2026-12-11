@@ -1,6 +1,6 @@
 import json
 import secrets
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
@@ -165,11 +165,10 @@ def create_app(db_path: str, admin_token: str, test_mode: bool) -> FastAPI:
         day_text = parse_date(request.query_params.get("date"))
         day = date.fromisoformat(day_text)
         settings = store.get_settings()
-        closures = store.closures_between(
-            resource_id, format_datetime(datetime.combine(day, datetime.min.time())),
-            format_datetime(datetime.combine(day + timedelta(days=1), datetime.min.time())),
-        )
-        busy = [(datetime.fromisoformat(c["start"]), datetime.fromisoformat(c["end"])) for c in closures]
+        busy = [
+            (datetime.fromisoformat(c["start"]), datetime.fromisoformat(c["end"]))
+            for c in store.closures_on(resource_id, day_text)
+        ]
         free = free_intervals(day, clock.now(settings["timezone"]), settings, store.is_holiday(day_text), busy)
         return {"date": day_text, "free": free}
 

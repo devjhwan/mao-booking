@@ -6,21 +6,26 @@ from datetime import date, datetime, timedelta
 from booking.validation import WEEKDAYS
 
 SLOT_MINUTES = 15
+DAY_MINUTES = 24 * 60
 
 Span = tuple[int, int]
 
 
 def last_bookable_date(today: date, window: dict | None) -> date | None:
+    """None when there is no limit, including a window that reaches past the calendar's end."""
     if window is None:
         return None
     amount = window["amount"]
-    if window["unit"] == "day":
-        return today + timedelta(days=amount)
-    if window["unit"] == "week":
-        return today + timedelta(weeks=amount)
-    month_index = today.month - 1 + amount
-    year, month = today.year + month_index // 12, month_index % 12 + 1
-    return date(year, month, min(today.day, calendar.monthrange(year, month)[1]))
+    if window["unit"] == "month":
+        month_index = today.month - 1 + amount
+        year, month = today.year + month_index // 12, month_index % 12 + 1
+        if year > date.max.year:
+            return None
+        return date(year, month, min(today.day, calendar.monthrange(year, month)[1]))
+    days = amount * 7 if window["unit"] == "week" else amount
+    if days > (date.max - today).days:
+        return None
+    return today + timedelta(days=days)
 
 
 def operating_spans(day: date, settings: dict, is_holiday: bool) -> list[Span]:
@@ -36,12 +41,11 @@ def operating_spans(day: date, settings: dict, is_holiday: bool) -> list[Span]:
 
 def span_on(day: date, start: datetime, end: datetime) -> Span | None:
     """The part of [start, end) that falls on `day`, or None."""
-    day_start = datetime.combine(day, datetime.min.time())
-    lo = max(start, day_start)
-    hi = min(end, day_start + timedelta(days=1))
-    if lo >= hi:
+    if start.date() > day or end.date() < day:
         return None
-    return (int((lo - day_start).total_seconds()) // 60, int((hi - day_start).total_seconds()) // 60)
+    lo = 0 if start.date() < day else start.hour * 60 + start.minute
+    hi = DAY_MINUTES if end.date() > day else end.hour * 60 + end.minute
+    return (lo, hi) if lo < hi else None
 
 
 def subtract(spans: list[Span], removed: list[Span]) -> list[Span]:
