@@ -1,6 +1,8 @@
+import asyncio
 import json
 import math
 import secrets
+from contextlib import asynccontextmanager
 from datetime import date, datetime
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
@@ -8,6 +10,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from booking import demo
 from booking.availability import booking_error, free_intervals
 from booking.clock import Clock
 from booking.store import Store
@@ -54,7 +57,17 @@ async def read_json(request: Request) -> object:
         json.dumps(body, ensure_ascii=False).encode("utf-8")
     except (ValueError, RecursionError):
         raise bad("request body must be valid JSON")
+    if request.app.state.demo_mode and demo.longest_string(body) > demo.MAX_INPUT_LENGTH:
+        raise too_long()
     return body
+
+
+def too_long() -> HTTPException:
+    return bad(f"input strings must be at most {demo.MAX_INPUT_LENGTH} characters")
+
+
+def demo_limit(count: int, what: str) -> HTTPException:
+    return HTTPException(status_code=409, detail=f"demo limit reached: at most {count} {what}")
 
 
 def paginated(request: Request, fetch) -> dict:
@@ -81,12 +94,33 @@ def date_filters(request: Request, column: str) -> tuple[str, tuple]:
     return where, params
 
 
-def create_app(db_path: str, admin_token: str, test_mode: bool) -> FastAPI:
-    app = FastAPI()
-    store = Store(db_path)
+# How often demo mode checks whether the daily reset time has come.
+DAILY_RESET_CHECK_SECONDS = 30
+
+
+def create_app(db_path: str, admin_token: str, test_mode: bool, demo_mode: bool = False) -> FastAPI:
+    store = Store(db_path, max_logs=demo.MAX_LOGS if demo_mode else None)
     clock = Clock()
+    daily_reset = demo.DailyReset(store, clock) if demo_mode else None
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        async def check() -> None:
+            while True:
+                await asyncio.sleep(DAILY_RESET_CHECK_SECONDS)
+                daily_reset.tick()
+
+        task = asyncio.create_task(check())
+        yield
+        task.cancel()
+
+    app = FastAPI(lifespan=lifespan if demo_mode else None)
     app.state.store = store
     app.state.clock = clock
+    app.state.demo_mode = demo_mode
+    app.state.daily_reset = daily_reset
+    if demo_mode:
+        daily_reset.run()
 
     @app.exception_handler(StarletteHTTPException)
     async def http_error(request: Request, exc: StarletteHTTPException) -> JSONResponse:
@@ -119,6 +153,10 @@ def create_app(db_path: str, admin_token: str, test_mode: bool) -> FastAPI:
 
     @app.middleware("http")
     async def end_bookings(request: Request, call_next):
+        if demo_mode:
+            inputs = [text for item in request.query_params.multi_items() for text in item]
+            if demo.longest_string([*inputs, request.headers.get("x-user-id", "")]) > demo.MAX_INPUT_LENGTH:
+                return JSONResponse({"detail": too_long().detail}, status_code=400)
         store.end_bookings(format_datetime(now()))
         return await call_next(request)
 
@@ -142,12 +180,21 @@ def create_app(db_path: str, admin_token: str, test_mode: bool) -> FastAPI:
             store.reset()
             return {}
 
+    if demo_mode:
+
+        @app.post("/demo/reset")
+        async def demo_reset() -> dict:
+            daily_reset.run()
+            return {}
+
     # resources
     @app.post("/resources", status_code=201, dependencies=[Depends(admin)])
     async def create_resource(request: Request) -> dict:
         body = require_object(await read_json(request))
         resource_id = parse_resource_id(require_str(body, "id"))
         name = require_str(body, "name")
+        if demo_mode and store.count("resources") >= demo.MAX_RESOURCES:
+            raise demo_limit(demo.MAX_RESOURCES, "resources")
         if not store.create_resource(resource_id, name, at()):
             raise HTTPException(status_code=409, detail="resource already exists")
         return {"id": resource_id, "name": name}
@@ -250,6 +297,8 @@ def create_app(db_path: str, admin_token: str, test_mode: bool) -> FastAPI:
         error = booking_error(start, end, current, store.get_settings(), store.is_holiday(start.date().isoformat()))
         if error:
             raise bad(error)
+        if demo_mode and store.count("bookings") >= demo.MAX_BOOKINGS:
+            raise demo_limit(demo.MAX_BOOKINGS, "bookings")
         booking = store.create_booking(
             resource_id, user_id, format_datetime(start), format_datetime(end), format_instant(current)
         )
