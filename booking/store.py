@@ -69,13 +69,15 @@ def closure_fields(closure: dict) -> dict:
 
 
 class Store:
-    def __init__(self, path: str) -> None:
+    def __init__(self, path: str, max_logs: int | None = None) -> None:
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(path, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys = ON")
         # Serialises check-then-write sequences that must be atomic, such as creating a booking.
         self.lock = threading.Lock()
+        # Beyond this many log entries the oldest are deleted; None keeps them all.
+        self.max_logs = max_logs
         with self.conn:
             self.conn.executescript(SCHEMA)
             self.conn.execute(
@@ -83,11 +85,15 @@ class Store:
                 (json.dumps(DEFAULT_SETTINGS),),
             )
 
-    def reset(self) -> None:
+    def reset(self, settings: dict = DEFAULT_SETTINGS) -> None:
+        """Deletes all data and stores `settings`."""
         with self.lock, self.conn:
             for table in ("bookings", "closures", "holidays", "resources", "logs"):
                 self.conn.execute(f"DELETE FROM {table}")
-            self.conn.execute("UPDATE settings SET data = ? WHERE id = 1", (json.dumps(DEFAULT_SETTINGS),))
+            self.conn.execute("UPDATE settings SET data = ? WHERE id = 1", (json.dumps(settings),))
+
+    def count(self, table: str) -> int:
+        return self.conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
 
     def page(self, query: str, params: tuple, order: str, page: int, size: int) -> tuple[list[dict], int]:
         """One page of the rows of `query` in `order`, and the number of all its rows."""
@@ -100,10 +106,14 @@ class Store:
     # log
     def _log(self, at: str, type_: str, actor: str, cause_id: int | None = None, **fields) -> int:
         """Writes a log entry and returns its id; callers run it inside the transaction of the change it records."""
-        return self.conn.execute(
+        log_id = self.conn.execute(
             "INSERT INTO logs (at, type, actor, cause_id, booking_id, resource_id, data) VALUES (?, ?, ?, ?, ?, ?, ?)",
             (at, type_, actor, cause_id, fields.get("booking_id"), fields.get("resource_id"), json.dumps(fields)),
         ).lastrowid
+        if self.max_logs is not None:
+            # Ids are consecutive: entries are only ever deleted from the oldest end, or all at once.
+            self.conn.execute("DELETE FROM logs WHERE id <= ?", (log_id - self.max_logs,))
+        return log_id
 
     def _reshape(self, bookings: list[dict], usable: Callable[[dict], list[list[str]]], cause_id: int, at: str) -> list:
         """Cuts each booking down to its usable pieces, logging what changed as caused by the admin change `cause_id`.
