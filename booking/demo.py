@@ -22,7 +22,7 @@ SETTINGS = {
     "booking_window": None,
 }
 RESOURCES = (("room-a", "Room A"), ("room-b", "Room B"), ("focus-booth", "Focus Booth"), ("board-room", "Board Room"))
-# Board Room is closed on the afternoon of the first Friday from the reset day.
+# Board Room is closed on the afternoon of the first open Friday after the reset day.
 BOARD_ROOM_CLOSURE = ("board-room", "12:00", "18:00", "Closed Friday afternoon")
 # (resource, open days after the reset day, start, end)
 BOOKINGS = (
@@ -89,16 +89,19 @@ def reset(store: Store, now: datetime) -> None:
     for resource_id, name in RESOURCES:
         store.create_resource(resource_id, name, at)
 
+    def open_days():
+        day = today
+        while True:
+            day += timedelta(days=1)
+            if day.weekday() < 5 and day.isoformat() not in holidays:
+                yield day
+
     resource_id, start, end, reason = BOARD_ROOM_CLOSURE
-    friday = today + timedelta(days=(4 - today.weekday()) % 7)
+    friday = next(day for day in open_days() if day.weekday() == 4)
     store.create_closure(resource_id, f"{friday}T{start}", f"{friday}T{end}", reason, at, today)
 
-    open_days = []
-    day = today
-    while len(open_days) < max(n for _, n, _, _ in BOOKINGS):
-        day += timedelta(days=1)
-        if day.weekday() < 5 and day.isoformat() not in holidays:
-            open_days.append(day)
+    days = open_days()
+    open_days = [next(days) for _ in range(max(n for _, n, _, _ in BOOKINGS))]
     for resource_id, n, start, end in BOOKINGS:
         day = open_days[n - 1]
         store.create_booking(resource_id, DEMO_USER, f"{day}T{start}", f"{day}T{end}", at)

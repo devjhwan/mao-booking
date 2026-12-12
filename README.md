@@ -29,8 +29,8 @@ For the public portfolio demo. With `BOOKING_DEMO=1`:
   - Holidays: the US federal holidays of the current and the next year, on their observed dates (a holiday on a
     Saturday is observed the Friday before, on a Sunday the Monday after).
   - Resources `room-a` (Room A), `room-b` (Room B), `focus-booth` (Focus Booth) and `board-room` (Board Room).
-    Board Room has a closure on the afternoon (12:00-18:00) of the first Friday from the reset day, so it
-    differs from the shared settings.
+    Board Room has a closure on the afternoon (12:00-18:00) of the first open Friday (not a holiday) after the
+    reset day, so it differs from the shared settings.
   - Bookings by the user `demo-carol`: on the first open day after the reset day Board Room 09:00-10:00,
     Room A 10:00-11:00 and Room B 13:00-14:30; on the second open day Focus Booth 09:00-10:00.
   - The log holds the entries written while creating this data.

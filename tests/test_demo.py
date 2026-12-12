@@ -118,7 +118,18 @@ def test_bookings_skip_weekends_and_holidays(demo_client):
         ("focus-booth", "2026-12-29T09:00", "2026-12-29T10:00"),
     ]
     closures = demo_client.get("/resources/board-room/closures").json()
-    assert [c["start"] for c in closures] == ["2026-12-25T12:00"]
+    assert [c["start"] for c in closures] == ["2027-01-08T12:00"]  # the 25th and Jan 1 are holidays
+
+
+@pytest.mark.parametrize("now,friday", [("2026-12-16T09:00", "2026-12-18"), ("2026-12-18T09:00", "2027-01-08")])
+def test_board_room_closure_is_on_the_first_open_friday_after_the_reset_day(demo_client, now, friday):
+    set_now(demo_client, now)
+    demo_client.post("/demo/reset")
+    [closure] = demo_client.get("/resources/board-room/closures").json()
+    assert (closure["start"], closure["end"]) == (f"{friday}T12:00", f"{friday}T18:00")
+    board_room = demo_client.get("/resources/board-room/availability", params={"date": friday}).json()["free"]
+    room_a = demo_client.get("/resources/room-a/availability", params={"date": friday}).json()["free"]
+    assert (board_room, room_a) == ([["08:00", "12:00"]], [["08:00", "18:00"]])
 
 
 def test_written_on_start(make_demo):
