@@ -95,6 +95,19 @@ def date_filters(request: Request, column: str) -> tuple[str, tuple]:
     return where, params
 
 
+def query_params(**descriptions: str) -> dict:
+    """OpenAPI extras declaring optional string query parameters. Handlers read and check them themselves."""
+    return {
+        "parameters": [
+            {"name": name, "in": "query", "required": False, "schema": {"type": "string"}, "description": text}
+            for name, text in descriptions.items()
+        ]
+    }
+
+
+PAGE_PARAMS = {"page": "Page number, from 1 (default 1).", "size": "Page size, 1 to 100 (default 20)."}
+NAME_FILTER = "Only resources whose name contains this text, ignoring case."
+
 # The longest date range, in days, that one multi-day availability request may cover.
 MAX_AVAILABILITY_DAYS = 31
 
@@ -203,7 +216,7 @@ def create_app(db_path: str, admin_token: str, test_mode: bool, demo_mode: bool 
             raise HTTPException(status_code=409, detail="resource already exists")
         return {"id": resource_id, "name": name}
 
-    @app.get("/resources")
+    @app.get("/resources", openapi_extra=query_params(q=NAME_FILTER, **PAGE_PARAMS))
     async def list_resources(request: Request) -> dict:
         q = request.query_params.get("q")
         return paginated(request, lambda page, size: store.resource_page(q, page, size))
@@ -340,7 +353,15 @@ def create_app(db_path: str, admin_token: str, test_mode: bool, demo_mode: bool 
         return paginated(request, lambda page, size: store.log_page(where, params, page, size))
 
     # availability
-    @app.get("/availability")
+    @app.get(
+        "/availability",
+        openapi_extra=query_params(
+            start="Span start, YYYY-MM-DDTHH:MM on a 15-minute boundary. Required.",
+            end="Span end, YYYY-MM-DDTHH:MM on a 15-minute boundary, on the date of start and after it. Required.",
+            q=NAME_FILTER,
+            **PAGE_PARAMS,
+        ),
+    )
     async def free_resources(request: Request) -> dict:
         """Resources free for the whole span [start, end); `reason` says why none can be booked then."""
         query = request.query_params
@@ -351,7 +372,13 @@ def create_app(db_path: str, admin_token: str, test_mode: bool, demo_mode: bool 
         page = paginated(request, lambda p, size: ([], 0) if reason else store.free_resource_page(*span, q, p, size))
         return {**page, "reason": reason}
 
-    @app.get("/resources/{resource_id}/availability")
+    @app.get(
+        "/resources/{resource_id}/availability",
+        openapi_extra=query_params(
+            date="One date, YYYY-MM-DD. Give either date or both from and to.",
+            **{"from": "First date of the range, YYYY-MM-DD.", "to": "Last date of the range, YYYY-MM-DD."},
+        ),
+    )
     async def availability(resource_id: str, request: Request) -> dict:
         """Free time of the resource on `date`, or on each day from `from` to `to` (at most 31 days)."""
         existing_resource(resource_id)

@@ -191,3 +191,14 @@ def test_bad_multi_day_parameters_are_400(rooms, params):
 def test_multi_day_unknown_resource_is_404(rooms):
     r = rooms.get("/resources/ghost/availability", params={"from": "2026-12-05", "to": "2026-12-06"})
     assert r.status_code == 404
+
+
+def test_openapi_declares_the_query_parameters(client):
+    paths = client.get("/openapi.json").json()["paths"]
+
+    def declared(path):
+        return {p["name"] for p in paths[path]["get"]["parameters"] if p["in"] == "query"}
+
+    assert declared("/availability") == {"start", "end", "q", "page", "size"}
+    assert declared("/resources") == {"q", "page", "size"}
+    assert declared("/resources/{resource_id}/availability") == {"date", "from", "to"}
