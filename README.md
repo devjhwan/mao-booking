@@ -19,6 +19,27 @@ BOOKING_ADMIN_TOKEN=secret python -m booking
 
 Run the tests with `bash test.sh`.
 
+## Availability search
+
+Like the other reads these need no auth. Dates and times are in the facility's configured time zone.
+
+- `GET /resources?q=` lists only the resources whose name contains `q`, ignoring case. Without `q` the list is
+  unchanged.
+- `GET /availability?start=YYYY-MM-DDTHH:MM&end=YYYY-MM-DDTHH:MM&q=&page=&size=` lists the resources that are free
+  for the whole span `[start, end)`: no booking and no closure overlaps it. It is paginated like the other lists
+  (`contents`, `page`, `size`, `content_length`, `total_length`, `total_pages`); each item is `{id, name}`, ordered
+  by name then id, and `q` filters by name as above. `start` and `end` follow the rules of `POST /bookings`
+  (15-minute boundaries, the same date, end after start); a missing or malformed one is `400`. A span that breaks a
+  facility rule (outside one operating interval, a closed day or holiday, a start that has passed, beyond the
+  booking window) is not an error: `contents` is empty and `reason` is the message `POST /bookings` would give.
+  Otherwise `reason` is `null`.
+- `GET /resources/{id}/availability?date=YYYY-MM-DD` returns `{"date": ..., "free": [[HH:MM, HH:MM], ...]}`, the
+  free time of the resource on that date.
+- `GET /resources/{id}/availability?from=YYYY-MM-DD&to=YYYY-MM-DD` returns `{"days": [{"date": ..., "free": ...}]}`
+  with the same free time for each date from `from` to `to` inclusive, in order. `from` must not be after `to`
+  and the range holds at most 31 dates; giving `date` together with `from` or `to`, or only one of `from` and `to`,
+  is `400`.
+
 ## Demo mode
 
 For the public portfolio demo. With `BOOKING_DEMO=1`:

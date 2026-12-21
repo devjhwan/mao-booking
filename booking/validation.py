@@ -81,6 +81,16 @@ def parse_slot_datetime(value: object, field: str) -> datetime:
     return parsed
 
 
+def parse_booking_span(start: object, end: object) -> tuple[datetime, datetime]:
+    """The start and end of a booking-shaped span: 15-minute boundaries, the same date, end after start."""
+    start, end = parse_slot_datetime(start, "start"), parse_slot_datetime(end, "end")
+    if start >= end:
+        raise bad("start must be before end")
+    if start.date() != end.date():
+        raise bad("start and end must be on the same date")
+    return start, end
+
+
 def format_datetime(value: datetime) -> str:
     return value.strftime("%Y-%m-%dT%H:%M")
 
