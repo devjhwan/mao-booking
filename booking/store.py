@@ -74,6 +74,7 @@ class Store:
         self.conn = sqlite3.connect(path, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys = ON")
+        self.conn.create_function("lower_text", 1, str.lower, deterministic=True)
         # Serialises check-then-write sequences that must be atomic, such as creating a booking.
         self.lock = threading.Lock()
         # Beyond this many log entries the oldest are deleted; None keeps them all.
@@ -196,8 +197,30 @@ class Store:
             )
 
     # resources
-    def resource_page(self, page: int, size: int) -> tuple[list[dict], int]:
-        return self.page("SELECT id, name FROM resources", (), "id", page, size)
+    @staticmethod
+    def _name_filter(q: str | None) -> tuple[str, tuple]:
+        """An SQL condition matching resources whose name contains `q`, ignoring case; none when `q` is None."""
+        if q is None:
+            return "", ()
+        return " AND instr(lower_text(name), lower_text(?)) > 0", (q,)
+
+    def resource_page(self, q: str | None, page: int, size: int) -> tuple[list[dict], int]:
+        where, params = self._name_filter(q)
+        return self.page(f"SELECT id, name FROM resources WHERE 1{where}", params, "id", page, size)
+
+    def free_resource_page(self, start: str, end: str, q: str | None, page: int, size: int) -> tuple[list[dict], int]:
+        """Resources with no closure and no booking overlapping [start, end), by name then id."""
+        where, params = self._name_filter(q)
+        return self.page(
+            "SELECT id, name FROM resources r"
+            " WHERE NOT EXISTS (SELECT 1 FROM closures c WHERE c.resource_id = r.id AND c.start < ? AND c.end > ?)"
+            " AND NOT EXISTS (SELECT 1 FROM bookings b WHERE b.resource_id = r.id AND b.start < ? AND b.end > ?)"
+            + where,
+            (end, start) * 2 + params,
+            "name, id",
+            page,
+            size,
+        )
 
     def get_resource(self, resource_id: str) -> dict | None:
         row = self.conn.execute("SELECT id, name FROM resources WHERE id = ?", (resource_id,)).fetchone()

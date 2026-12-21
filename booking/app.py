@@ -3,7 +3,7 @@ import json
 import math
 import secrets
 from contextlib import asynccontextmanager
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
@@ -18,6 +18,7 @@ from booking.validation import (
     bad,
     format_datetime,
     format_instant,
+    parse_booking_span,
     parse_date,
     parse_datetime,
     parse_page,
@@ -93,6 +94,9 @@ def date_filters(request: Request, column: str) -> tuple[str, tuple]:
             params += (parse_date(request.query_params[field], field),)
     return where, params
 
+
+# The longest date range, in days, that one multi-day availability request may cover.
+MAX_AVAILABILITY_DAYS = 31
 
 # How often demo mode checks whether the daily reset time has come.
 DAILY_RESET_CHECK_SECONDS = 30
@@ -201,7 +205,8 @@ def create_app(db_path: str, admin_token: str, test_mode: bool, demo_mode: bool 
 
     @app.get("/resources")
     async def list_resources(request: Request) -> dict:
-        return paginated(request, store.resource_page)
+        q = request.query_params.get("q")
+        return paginated(request, lambda page, size: store.resource_page(q, page, size))
 
     @app.patch("/resources/{resource_id}", dependencies=[Depends(admin)])
     async def rename_resource(resource_id: str, request: Request) -> dict:
@@ -286,12 +291,7 @@ def create_app(db_path: str, admin_token: str, test_mode: bool, demo_mode: bool 
         user_id = user(request)
         body = require_object(await read_json(request))
         resource_id = require_str(body, "resource_id")
-        start = parse_slot_datetime(require_str(body, "start"), "start")
-        end = parse_slot_datetime(require_str(body, "end"), "end")
-        if start >= end:
-            raise bad("start must be before end")
-        if start.date() != end.date():
-            raise bad("start and end must be on the same date")
+        start, end = parse_booking_span(require_str(body, "start"), require_str(body, "end"))
         existing_resource(resource_id)
         current = now()
         error = booking_error(start, end, current, store.get_settings(), store.is_holiday(start.date().isoformat()))
@@ -340,16 +340,43 @@ def create_app(db_path: str, admin_token: str, test_mode: bool, demo_mode: bool 
         return paginated(request, lambda page, size: store.log_page(where, params, page, size))
 
     # availability
+    @app.get("/availability")
+    async def free_resources(request: Request) -> dict:
+        """Resources free for the whole span [start, end); `reason` says why none can be booked then."""
+        query = request.query_params
+        start, end = parse_booking_span(query.get("start"), query.get("end"))
+        reason = booking_error(start, end, now(), store.get_settings(), store.is_holiday(start.date().isoformat()))
+        q = query.get("q")
+        span = format_datetime(start), format_datetime(end)
+        page = paginated(request, lambda p, size: ([], 0) if reason else store.free_resource_page(*span, q, p, size))
+        return {**page, "reason": reason}
+
     @app.get("/resources/{resource_id}/availability")
     async def availability(resource_id: str, request: Request) -> dict:
+        """Free time of the resource on `date`, or on each day from `from` to `to` (at most 31 days)."""
         existing_resource(resource_id)
-        day_text = parse_date(request.query_params.get("date"))
-        day = date.fromisoformat(day_text)
+        query = request.query_params
+        if "from" in query or "to" in query:
+            if "date" in query:
+                raise bad("give either date or from and to, not both")
+            first = date.fromisoformat(parse_date(query.get("from"), "from"))
+            last = date.fromisoformat(parse_date(query.get("to"), "to"))
+            if first > last:
+                raise bad("from must not be after to")
+            if (last - first).days >= MAX_AVAILABILITY_DAYS:
+                raise bad(f"the range from from to to must be at most {MAX_AVAILABILITY_DAYS} days")
+        else:
+            first = last = date.fromisoformat(parse_date(query.get("date")))
         busy = [
-            (datetime.fromisoformat(c["start"]), datetime.fromisoformat(c["end"]))
-            for c in store.busy_between(resource_id, f"{day_text}T00:00", f"{day_text}T24:00")
+            (datetime.fromisoformat(b["start"]), datetime.fromisoformat(b["end"]))
+            for b in store.busy_between(resource_id, f"{first}T00:00", f"{last}T24:00")
         ]
-        free = free_intervals(day, now(), store.get_settings(), store.is_holiday(day_text), busy)
-        return {"date": day_text, "free": free}
+        current, settings = now(), store.get_settings()
+        days = [first + timedelta(days=i) for i in range((last - first).days + 1)]
+        free = [
+            {"date": str(day), "free": free_intervals(day, current, settings, store.is_holiday(str(day)), busy)}
+            for day in days
+        ]
+        return free[0] if "date" in query else {"days": free}
 
     return app
